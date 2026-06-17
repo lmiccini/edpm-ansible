@@ -21,7 +21,11 @@
     edpm_instanceha_monitoring_heartbeat_enabled: true
     edpm_instanceha_monitoring_heartbeat_ip: "192.168.122.100"
     edpm_instanceha_monitoring_config_src: "{{ lookup('env', 'MOLECULE_SCENARIO_DIRECTORY') }}/test-data"
+    edpm_instanceha_monitoring_guest_monitor_enabled: true
+    edpm_instanceha_monitoring_guest_monitor_interval: 10
+    edpm_instanceha_monitoring_guest_monitor_timeout: 2
+    edpm_instanceha_monitoring_guest_monitor_failure_threshold: 3
   tasks:
-    - name: Deploy instanceha heartbeat
+    - name: Deploy instanceha monitoring
       ansible.builtin.import_role:
         name: osp.edpm.edpm_instanceha_monitoring

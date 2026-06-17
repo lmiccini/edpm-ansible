@@ -1,0 +1,17 @@
+# {{ ansible_managed }}
+[Unit]
+Description=InstanceHA introspective guest monitor
+After=network-online.target libvirtd.service
+Wants=libvirtd.service
+
+[Service]
+Type=simple
+Restart=always
+RestartSec=5
+LoadCredential=hmac-key:{{ edpm_instanceha_monitoring_heartbeat_hmac_key_file }}
+ExecStart=/usr/local/bin/instanceha-guest-monitor.py
+StandardOutput=journal
+StandardError=journal
+
+[Install]
+WantedBy=multi-user.target

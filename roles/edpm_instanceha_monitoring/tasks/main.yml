@@ -33,3 +33,23 @@
     enabled: false
   when: not (edpm_instanceha_monitoring_heartbeat_enabled | bool)
   failed_when: false
+
+- name: Configure instanceha guest monitor
+  ansible.builtin.include_tasks: configure_guest_monitor.yml
+  when: edpm_instanceha_monitoring_guest_monitor_enabled | bool
+
+- name: Flush handlers after guest monitor configure
+  ansible.builtin.meta: flush_handlers
+
+- name: Run instanceha guest monitor
+  ansible.builtin.include_tasks: run_guest_monitor.yml
+  when: edpm_instanceha_monitoring_guest_monitor_enabled | bool
+
+- name: Disable instanceha guest monitor
+  become: true
+  ansible.builtin.systemd_service:
+    name: instanceha-guest-monitor.service
+    state: stopped
+    enabled: false
+  when: not (edpm_instanceha_monitoring_guest_monitor_enabled | bool)
+  failed_when: false

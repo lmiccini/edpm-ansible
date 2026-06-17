@@ -100,3 +100,80 @@
           - "'OnUnitActiveSec=30s' in heartbeat_timer_content.content | b64decode"
           - "'RandomizedDelaySec=10s' in heartbeat_timer_content.content | b64decode"
         fail_msg: "Heartbeat timer content is incorrect"
+
+    # --- Guest monitor verification ---
+
+    - name: Check guest monitor script exists
+      become: true
+      ansible.builtin.stat:
+        path: /usr/local/bin/instanceha-guest-monitor.py
+      register: guest_monitor_script
+
+    - name: Assert guest monitor script is deployed correctly
+      ansible.builtin.assert:
+        that:
+          - guest_monitor_script.stat.exists
+          - guest_monitor_script.stat.mode == '0755'
+        fail_msg: "Guest monitor script not deployed or wrong permissions"
+
+    - name: Read guest monitor script content
+      become: true
+      ansible.builtin.slurp:
+        src: /usr/local/bin/instanceha-guest-monitor.py
+      register: guest_monitor_script_content
+
+    - name: Assert guest monitor script has correct content
+      ansible.builtin.assert:
+        that:
+          - "'import libvirt' in guest_monitor_script_content.content | b64decode"
+          - "'guest-ping' in guest_monitor_script_content.content | b64decode"
+          - "'0x474D5631' in guest_monitor_script_content.content | b64decode"
+          - "'192.168.122.100' in guest_monitor_script_content.content | b64decode"
+          - "'7412' in guest_monitor_script_content.content | b64decode"
+          - "'POLL_INTERVAL = 10' in guest_monitor_script_content.content | b64decode"
+          - "'PING_TIMEOUT = 2' in guest_monitor_script_content.content | b64decode"
+          - "'FAILURE_THRESHOLD = 3' in guest_monitor_script_content.content | b64decode"
+        fail_msg: "Guest monitor script content is incorrect"
+
+    - name: Check guest monitor service unit exists
+      become: true
+      ansible.builtin.stat:
+        path: /etc/systemd/system/instanceha-guest-monitor.service
+      register: guest_monitor_service
+
+    - name: Assert guest monitor service unit is deployed correctly
+      ansible.builtin.assert:
+        that:
+          - guest_monitor_service.stat.exists
+          - guest_monitor_service.stat.mode == '0644'
+        fail_msg: "Guest monitor service unit not deployed or wrong permissions"
+
+    - name: Read guest monitor service content
+      become: true
+      ansible.builtin.slurp:
+        src: /etc/systemd/system/instanceha-guest-monitor.service
+      register: guest_monitor_service_content
+
+    - name: Assert guest monitor service has correct content
+      ansible.builtin.assert:
+        that:
+          - "'Type=simple' in guest_monitor_service_content.content | b64decode"
+          - "'Restart=always' in guest_monitor_service_content.content | b64decode"
+          - "'RestartSec=5' in guest_monitor_service_content.content | b64decode"
+          - "'LoadCredential=hmac-key' in guest_monitor_service_content.content | b64decode"
+          - "'libvirtd.service' in guest_monitor_service_content.content | b64decode"
+          - "'WantedBy=multi-user.target' in guest_monitor_service_content.content | b64decode"
+        fail_msg: "Guest monitor service content is incorrect"
+
+    - name: Check HMAC key file exists
+      become: true
+      ansible.builtin.stat:
+        path: /var/lib/openstack/instanceha-monitoring/hmac-key
+      register: hmac_key_file
+
+    - name: Assert HMAC key file is deployed correctly
+      ansible.builtin.assert:
+        that:
+          - hmac_key_file.stat.exists
+          - hmac_key_file.stat.mode == '0400'
+        fail_msg: "HMAC key file not deployed or wrong permissions"

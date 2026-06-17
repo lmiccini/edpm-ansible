@@ -41,3 +41,46 @@ argument_specs:
         description: >-
           EDPM config source path where K8s secrets are mounted in the
           ansible-runner pod. The HMAC key is auto-detected from here.
+      edpm_instanceha_monitoring_guest_monitor_enabled:
+        type: bool
+        default: false
+        description: >-
+          Whether to enable the introspective guest monitor on compute
+          nodes. When enabled, a long-running daemon periodically pings
+          the QEMU guest agent inside each VM and sends a notification
+          when a guest becomes unresponsive. VMs without a QEMU guest
+          agent are silently ignored.
+      edpm_instanceha_monitoring_guest_monitor_ip:
+        type: str
+        default: ""
+        description: >-
+          IP address of the instanceha pod for guest monitor
+          notifications. Falls back to heartbeat_ip if empty.
+          At scale (1000+ nodes), use a separate IP or at minimum
+          a separate port to isolate bursty guest notifications
+          from steady-state heartbeat traffic.
+      edpm_instanceha_monitoring_guest_monitor_port:
+        type: int
+        default: 7412
+        description: >-
+          UDP port for guest monitor notifications. Uses a dedicated
+          port separate from the heartbeat port so the receiver can
+          size its socket buffer independently.
+      edpm_instanceha_monitoring_guest_monitor_interval:
+        type: int
+        default: 10
+        description: >-
+          Polling interval in seconds for QEMU guest agent pings.
+      edpm_instanceha_monitoring_guest_monitor_timeout:
+        type: int
+        default: 2
+        description: >-
+          Timeout in seconds for each guest-ping command.
+      edpm_instanceha_monitoring_guest_monitor_failure_threshold:
+        type: int
+        default: 3
+        description: >-
+          Number of consecutive ping failures before sending a
+          notification. The notification is sent after fail_count
+          exceeds this threshold (threshold=3 means notification
+          on the 4th consecutive failure).

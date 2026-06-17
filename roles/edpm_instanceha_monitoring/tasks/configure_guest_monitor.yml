@@ -1,0 +1,113 @@
+---
+# Copyright 2026 Red Hat, Inc.
+# All Rights Reserved.
+#
+# Licensed under the Apache License, Version 2.0 (the "License"); you may
+# not use this file except in compliance with the License. You may obtain
+# a copy of the License at
+#
+#     http://www.apache.org/licenses/LICENSE-2.0
+#
+# Unless required by applicable law or agreed to in writing, software
+# distributed under the License is distributed on an "AS IS" BASIS, WITHOUT
+# WARRANTIES OR CONDITIONS OF ANY KIND, either express or implied. See the
+# License for the specific language governing permissions and limitations
+# under the License.
+
+- name: Resolve guest monitor target IP
+  ansible.builtin.set_fact:
+    _guest_monitor_resolved_ip: >-
+      {{ edpm_instanceha_monitoring_guest_monitor_ip
+         | default(edpm_instanceha_monitoring_heartbeat_ip, true) }}
+
+- name: Validate guest monitor target IP is configured
+  ansible.builtin.assert:
+    that:
+      - _guest_monitor_resolved_ip | trim | length > 0
+      - _guest_monitor_resolved_ip | trim | regex_search('^[0-9a-fA-F.:]+$') is not none
+    fail_msg: >-
+      Either edpm_instanceha_monitoring_guest_monitor_ip or
+      edpm_instanceha_monitoring_heartbeat_ip must be set to a valid
+      IP address when the guest monitor is enabled.
+
+- name: Validate guest monitor port is valid
+  ansible.builtin.assert:
+    that:
+      - edpm_instanceha_monitoring_guest_monitor_port | int > 0
+      - edpm_instanceha_monitoring_guest_monitor_port | int <= 65535
+    fail_msg: >-
+      edpm_instanceha_monitoring_guest_monitor_port must be an integer
+      between 1 and 65535.
+
+- name: Validate guest monitor interval
+  ansible.builtin.assert:
+    that:
+      - edpm_instanceha_monitoring_guest_monitor_interval | int > 0
+    fail_msg: >-
+      edpm_instanceha_monitoring_guest_monitor_interval must be a positive integer.
+
+- name: Validate guest monitor timeout
+  ansible.builtin.assert:
+    that:
+      - edpm_instanceha_monitoring_guest_monitor_timeout | int > 0
+    fail_msg: >-
+      edpm_instanceha_monitoring_guest_monitor_timeout must be a positive integer.
+
+- name: Validate guest monitor failure threshold
+  ansible.builtin.assert:
+    that:
+      - edpm_instanceha_monitoring_guest_monitor_failure_threshold | int > 0
+    fail_msg: >-
+      edpm_instanceha_monitoring_guest_monitor_failure_threshold must be a positive integer.
+
+- name: Ensure python3-libvirt is installed
+  become: true
+  ansible.builtin.package:
+    name: python3-libvirt
+    state: present
+
+- name: Read HMAC key from EDPM-mounted config
+  delegate_to: localhost
+  ansible.builtin.slurp:
+    src: "{{ edpm_instanceha_monitoring_config_src }}/hmac-key"
+  register: _hmac_key_file
+  no_log: true
+
+- name: Ensure instanceha config directory exists
+  become: true
+  ansible.builtin.file:
+    path: "{{ edpm_instanceha_monitoring_heartbeat_hmac_key_file | dirname }}"
+    state: directory
+    mode: "0755"
+    owner: root
+    group: root
+
+- name: Deploy heartbeat HMAC key file
+  become: true
+  ansible.builtin.copy:
+    content: "{{ _hmac_key_file.content | b64decode | trim }}"
+    dest: "{{ edpm_instanceha_monitoring_heartbeat_hmac_key_file }}"
+    mode: "0400"
+    owner: root
+    group: root
+  no_log: true
+
+- name: Deploy instanceha guest monitor script
+  become: true
+  ansible.builtin.template:
+    src: instanceha-guest-monitor.py.j2
+    dest: /usr/local/bin/instanceha-guest-monitor.py
+    mode: "0755"
+    owner: root
+    group: root
+
+- name: Deploy instanceha guest monitor service unit
+  become: true
+  ansible.builtin.template:
+    src: instanceha-guest-monitor.service.j2
+    dest: /etc/systemd/system/instanceha-guest-monitor.service
+    mode: "0644"
+    owner: root
+    group: root
+  notify:
+    - Reload systemd daemon

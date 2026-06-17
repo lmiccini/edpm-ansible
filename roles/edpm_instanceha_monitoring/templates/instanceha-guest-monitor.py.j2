@@ -1,0 +1,371 @@
+#!/usr/bin/python3
+# {{ ansible_managed }}
+# Introspective guest monitor: periodically pings the QEMU guest agent
+# inside each running VM and sends a signed UDP notification (GMV1) to
+# the instanceha pod when a guest becomes unresponsive.
+#
+# VMs without a QEMU guest agent channel are silently ignored.
+#
+# Scaling: guest-ping calls are parallelized with a thread pool so nodes
+# with hundreds of VMs complete each poll cycle within the interval.
+# Notifications are rate-limited to avoid overwhelming the receiver
+# during correlated failures (e.g. shared storage outage).
+
+import hashlib
+import hmac
+import logging
+import os
+import signal
+import socket
+import struct
+import sys
+import time
+from concurrent.futures import ThreadPoolExecutor, as_completed
+from xml.etree import ElementTree
+
+import libvirt
+
+# ---------------------------------------------------------------------------
+# Configuration (templated by Ansible)
+# ---------------------------------------------------------------------------
+TARGET_IP = '{{ edpm_instanceha_monitoring_guest_monitor_ip | default(edpm_instanceha_monitoring_heartbeat_ip, true) }}'
+TARGET_PORT = {{ edpm_instanceha_monitoring_guest_monitor_port }}
+POLL_INTERVAL = {{ edpm_instanceha_monitoring_guest_monitor_interval }}
+PING_TIMEOUT = {{ edpm_instanceha_monitoring_guest_monitor_timeout }}
+FAILURE_THRESHOLD = {{ edpm_instanceha_monitoring_guest_monitor_failure_threshold }}
+
+LIBVIRT_URI = 'qemu:///system'
+RECONNECT_DELAY = 5
+
+# Max concurrent guest-ping threads.  Each thread blocks for up to
+# PING_TIMEOUT seconds, so the worst-case wall-clock for one poll
+# cycle is  ceil(num_vms / PING_WORKERS) * PING_TIMEOUT.
+# 32 workers * 2s timeout = ~200 VMs scanned in ~14s.
+PING_WORKERS = 32
+
+# Notifications per poll cycle.  Caps the burst of UDP packets sent to
+# the receiver when many VMs fail simultaneously (e.g. shared storage).
+# Remaining VMs will be notified in subsequent cycles.
+NOTIFY_BURST_LIMIT = 20
+
+# Minimum seconds between notifications for the same VM.  Prevents
+# re-notification spam if the receiver is slow to act and the VM
+# cycles through reported -> discovery -> error -> reported again.
+NOTIFY_COOLDOWN = 300
+
+KEY_PATH = os.path.join(os.environ['CREDENTIALS_DIRECTORY'], 'hmac-key')
+HOSTNAME = os.uname().nodename.split('.')[0]
+
+EVENT_QEMU_GA_UNRESPONSIVE = 0x01
+
+# GMV1 magic: 0x474D5631 ("GMV1")
+MAGIC = struct.pack('!I', 0x474D5631)
+
+logging.basicConfig(
+    level=logging.INFO,
+    format='%(asctime)s %(levelname)s %(message)s',
+    stream=sys.stderr,
+)
+log = logging.getLogger('guest-monitor')
+
+# ---------------------------------------------------------------------------
+# HMAC key
+# ---------------------------------------------------------------------------
+with open(KEY_PATH, 'r') as _f:
+    HMAC_KEY = bytes.fromhex(_f.read().strip())
+
+# ---------------------------------------------------------------------------
+# Per-VM state machine
+# ---------------------------------------------------------------------------
+# States: discovery, healthy, error, reported
+# Transitions:
+#   discovery  + pingable     -> healthy
+#   discovery  + not_pingable -> discovery
+#   healthy    + pingable     -> healthy
+#   healthy    + not_pingable -> error
+#   error      + pingable     -> healthy
+#   error      + not_pingable -> error (increment fail_count)
+#   error      + threshold    -> reported (send notification)
+#   reported   + pingable     -> discovery
+#   reported   + not_pingable -> reported
+#
+# Reset to discovery on VIR_DOMAIN_EVENT_STARTED.
+
+vm_states = {}  # uuid -> {'state': str, 'fail_count': int, 'notified': bool, 'last_notify': float}
+
+
+def get_vm_state(uuid):
+    if uuid not in vm_states:
+        vm_states[uuid] = {
+            'state': 'discovery',
+            'fail_count': 0,
+            'notified': False,
+            'last_notify': 0.0,
+        }
+    return vm_states[uuid]
+
+
+def on_pingable(uuid):
+    s = get_vm_state(uuid)
+    prev = s['state']
+    if prev == 'reported':
+        s['state'] = 'discovery'
+        s['fail_count'] = 0
+        s['notified'] = False
+    elif prev in ('discovery', 'healthy', 'error'):
+        s['state'] = 'healthy'
+        s['fail_count'] = 0
+    if prev != s['state']:
+        log.info('%s: %s -> %s', uuid, prev, s['state'])
+
+
+def on_not_pingable(uuid):
+    s = get_vm_state(uuid)
+    prev = s['state']
+    if prev == 'discovery':
+        pass  # stay in discovery
+    elif prev == 'healthy':
+        s['state'] = 'error'
+        s['fail_count'] = 1
+    elif prev == 'error':
+        s['fail_count'] += 1
+    elif prev == 'reported':
+        pass  # no re-notification
+    if prev != s['state']:
+        log.info('%s: %s -> %s', uuid, prev, s['state'])
+
+
+def should_notify(uuid):
+    s = get_vm_state(uuid)
+    if s['state'] != 'error' or s['fail_count'] <= FAILURE_THRESHOLD:
+        return False
+    if s['notified']:
+        return False
+    if time.monotonic() - s['last_notify'] < NOTIFY_COOLDOWN:
+        return False
+    return True
+
+
+def mark_notified(uuid):
+    s = get_vm_state(uuid)
+    s['state'] = 'reported'
+    s['notified'] = True
+    s['last_notify'] = time.monotonic()
+    log.info('%s: error -> reported (notification sent)', uuid)
+
+
+def reset_vm(uuid):
+    if uuid in vm_states:
+        log.info('%s: reset to discovery (VM restarted)', uuid)
+    vm_states[uuid] = {
+        'state': 'discovery',
+        'fail_count': 0,
+        'notified': False,
+        'last_notify': vm_states.get(uuid, {}).get('last_notify', 0.0),
+    }
+
+
+def prune_stale(active_uuids):
+    stale = set(vm_states) - active_uuids
+    for uuid in stale:
+        del vm_states[uuid]
+
+
+# ---------------------------------------------------------------------------
+# QEMU guest agent helpers
+# ---------------------------------------------------------------------------
+# Cache which VMs have a guest agent channel to avoid re-parsing XML
+# every cycle.  Invalidated on VM restart (lifecycle_callback clears it).
+_ga_cache = {}  # uuid -> bool
+
+
+def has_qemu_guest_agent(dom):
+    uuid = dom.UUIDString()
+    if uuid in _ga_cache:
+        return _ga_cache[uuid]
+
+    result = False
+    try:
+        xml = dom.XMLDesc(0)
+        tree = ElementTree.fromstring(xml)
+        for channel in tree.findall('.//devices/channel'):
+            target = channel.find('target')
+            if target is not None and 'org.qemu.guest_agent' in (target.get('name') or ''):
+                source = channel.find('source')
+                if source is not None and source.get('mode') == 'bind':
+                    result = True
+                    break
+    except (libvirt.libvirtError, ElementTree.ParseError):
+        pass
+
+    _ga_cache[uuid] = result
+    return result
+
+
+def guest_ping(dom, timeout):
+    try:
+        ret = dom.agentCommand('{"execute": "guest-ping"}', timeout, 0)
+        return ret is not None
+    except libvirt.libvirtError:
+        return False
+
+
+def ping_one_vm(conn, dom_id, timeout):
+    """Ping a single VM's guest agent.  Returns (uuid, has_ga, pingable)."""
+    try:
+        dom = conn.lookupByID(dom_id)
+        uuid = dom.UUIDString()
+        if not has_qemu_guest_agent(dom):
+            return (uuid, False, False)
+        ok = guest_ping(dom, timeout)
+        return (uuid, True, ok)
+    except libvirt.libvirtError:
+        return (None, False, False)
+
+
+# ---------------------------------------------------------------------------
+# UDP notification sender (GMV1 protocol)
+# ---------------------------------------------------------------------------
+def send_notification(uuid):
+    hostname_bytes = HOSTNAME.encode('utf-8')
+    uuid_bytes = uuid.encode('ascii')
+    timestamp = struct.pack('!Q', int(time.time()))
+    event_code = struct.pack('B', EVENT_QEMU_GA_UNRESPONSIVE)
+    hostname_len = struct.pack('B', len(hostname_bytes))
+
+    payload = MAGIC + timestamp + event_code + hostname_len + hostname_bytes + uuid_bytes
+    signature = hmac.new(HMAC_KEY, payload, hashlib.sha256).digest()
+    packet = payload + signature
+
+    try:
+        info = socket.getaddrinfo(TARGET_IP, TARGET_PORT, type=socket.SOCK_DGRAM)[0]
+        sock = socket.socket(info[0], info[1])
+        try:
+            sock.sendto(packet, info[4])
+        finally:
+            sock.close()
+        log.warning('Sent QEMU_GA_UNRESPONSIVE notification for %s', uuid)
+    except OSError as e:
+        log.error('Failed to send notification for %s: %s', uuid, e)
+
+
+# ---------------------------------------------------------------------------
+# Libvirt lifecycle event callback
+# ---------------------------------------------------------------------------
+def lifecycle_callback(conn, dom, event, detail, opaque):
+    if event == libvirt.VIR_DOMAIN_EVENT_STARTED:
+        uuid = dom.UUIDString()
+        _ga_cache.pop(uuid, None)
+        reset_vm(uuid)
+
+
+# ---------------------------------------------------------------------------
+# Main loop
+# ---------------------------------------------------------------------------
+running = True
+
+
+def handle_signal(signum, frame):
+    global running
+    log.info('Received signal %d, shutting down', signum)
+    running = False
+
+
+signal.signal(signal.SIGTERM, handle_signal)
+signal.signal(signal.SIGINT, handle_signal)
+
+
+def monitor_loop():
+    global running
+
+    while running:
+        conn = None
+        try:
+            conn = libvirt.open(LIBVIRT_URI)
+            log.info('Connected to libvirt at %s', LIBVIRT_URI)
+
+            conn.domainEventRegisterAny(
+                None,
+                libvirt.VIR_DOMAIN_EVENT_ID_LIFECYCLE,
+                lifecycle_callback,
+                None,
+            )
+            conn.setKeepAlive(5, 3)
+
+            while running and conn.isAlive():
+                active_uuids = set()
+                notifications_this_cycle = 0
+
+                try:
+                    dom_ids = conn.listDomainsID()
+                except libvirt.libvirtError as e:
+                    log.warning('Error listing domains: %s', e)
+                    dom_ids = []
+
+                # Fan out guest-ping calls across a thread pool so
+                # nodes with many VMs don't exceed the poll interval.
+                with ThreadPoolExecutor(max_workers=min(PING_WORKERS, max(len(dom_ids), 1))) as pool:
+                    futures = {
+                        pool.submit(ping_one_vm, conn, dom_id, PING_TIMEOUT): dom_id
+                        for dom_id in dom_ids
+                    }
+                    for future in as_completed(futures):
+                        uuid, has_ga, pingable = future.result()
+                        if uuid is None:
+                            continue
+                        active_uuids.add(uuid)
+                        if not has_ga:
+                            continue
+
+                        if pingable:
+                            on_pingable(uuid)
+                        else:
+                            on_not_pingable(uuid)
+
+                        if (should_notify(uuid)
+                                and notifications_this_cycle < NOTIFY_BURST_LIMIT):
+                            send_notification(uuid)
+                            mark_notified(uuid)
+                            notifications_this_cycle += 1
+
+                if notifications_this_cycle >= NOTIFY_BURST_LIMIT:
+                    log.warning(
+                        'Hit notification burst limit (%d), remaining '
+                        'VMs will be notified next cycle',
+                        NOTIFY_BURST_LIMIT,
+                    )
+
+                prune_stale(active_uuids)
+
+                # Process libvirt events and sleep in small increments
+                # so we can respond to signals promptly.
+                deadline = time.monotonic() + POLL_INTERVAL
+                while running and time.monotonic() < deadline:
+                    try:
+                        libvirt.virEventRunDefaultImpl()
+                    except Exception:
+                        pass
+                    remaining = deadline - time.monotonic()
+                    if remaining > 0:
+                        time.sleep(min(remaining, 1.0))
+
+        except libvirt.libvirtError as e:
+            log.warning('Libvirt connection lost: %s', e)
+        finally:
+            if conn is not None:
+                try:
+                    conn.close()
+                except Exception:
+                    pass
+
+        if running:
+            log.info('Reconnecting to libvirt in %ds', RECONNECT_DELAY)
+            time.sleep(RECONNECT_DELAY)
+
+
+if __name__ == '__main__':
+    libvirt.virEventRegisterDefaultImpl()
+    log.info('Starting guest monitor (interval=%ds, threshold=%d, workers=%d)',
+             POLL_INTERVAL, FAILURE_THRESHOLD, PING_WORKERS)
+    monitor_loop()
+    log.info('Guest monitor stopped')
