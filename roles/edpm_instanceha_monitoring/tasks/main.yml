@@ -33,3 +33,23 @@
     enabled: false
   when: not (edpm_instanceha_monitoring_heartbeat_enabled | bool)
   failed_when: false
+
+- name: Configure instanceha watchdog
+  ansible.builtin.include_tasks: configure_watchdog.yml
+  when: edpm_instanceha_monitoring_watchdog_enabled | bool
+
+- name: Flush handlers after watchdog configure
+  ansible.builtin.meta: flush_handlers
+
+- name: Run instanceha watchdog
+  ansible.builtin.include_tasks: run_watchdog.yml
+  when: edpm_instanceha_monitoring_watchdog_enabled | bool
+
+- name: Disable instanceha watchdog
+  become: true
+  ansible.builtin.systemd_service:
+    name: instanceha-watchdog.service
+    state: stopped
+    enabled: false
+  when: not (edpm_instanceha_monitoring_watchdog_enabled | bool)
+  failed_when: false

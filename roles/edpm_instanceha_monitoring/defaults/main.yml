@@ -44,3 +44,21 @@ edpm_instanceha_monitoring_heartbeat_hmac_key_file: "/var/lib/openstack/instance
 # EDPM config source path (where K8s secrets are mounted in ansible-runner).
 # The OpenStackDataPlaneService mounts the heartbeat-hmac secret here.
 edpm_instanceha_monitoring_config_src: "/var/lib/openstack/configs/instanceha-monitoring"
+
+# Whether to enable the hardware watchdog keeper on compute nodes.
+# When enabled, a long-running service opens /dev/watchdog and resets
+# the timer at regular intervals. If the service dies or the host crashes, the
+# hardware watchdog fires and resets the node, allowing InstanceHA's
+# watchdog fencing agent to confirm the host is dead and evacuate VMs.
+# NOTE: enabling this arms the hardware watchdog. Disabling it later
+# requires a careful drain — stopping the service will trigger a
+# reboot unless the watchdog driver supports magic close.
+edpm_instanceha_monitoring_watchdog_enabled: false
+
+# Path to the hardware watchdog device.
+edpm_instanceha_monitoring_watchdog_device: /dev/watchdog
+
+# Interval in seconds between watchdog writes.
+# Must be less than half the hardware watchdog timeout configured in
+# the BIOS/BMC (e.g., if HW timeout is 60s, set this to ≤ 25s).
+edpm_instanceha_monitoring_watchdog_interval: 15

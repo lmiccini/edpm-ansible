@@ -1,0 +1,14 @@
+# {{ ansible_managed }}
+[Unit]
+Description=InstanceHA hardware watchdog keeper
+After=network-online.target
+ConditionPathExists={{ edpm_instanceha_monitoring_watchdog_device }}
+
+[Service]
+Type=simple
+ExecStart=/usr/local/bin/instanceha-watchdog.py
+Restart=on-failure
+RestartSec=5
+
+[Install]
+WantedBy=multi-user.target

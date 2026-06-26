@@ -100,3 +100,57 @@
           - "'OnUnitActiveSec=30s' in heartbeat_timer_content.content | b64decode"
           - "'RandomizedDelaySec=10s' in heartbeat_timer_content.content | b64decode"
         fail_msg: "Heartbeat timer content is incorrect"
+
+    - name: Check watchdog script exists
+      become: true
+      ansible.builtin.stat:
+        path: /usr/local/bin/instanceha-watchdog.py
+      register: watchdog_script
+
+    - name: Assert watchdog script is deployed correctly
+      ansible.builtin.assert:
+        that:
+          - watchdog_script.stat.exists
+          - watchdog_script.stat.mode == '0755'
+        fail_msg: "Watchdog script not deployed or wrong permissions"
+
+    - name: Read watchdog script content
+      become: true
+      ansible.builtin.slurp:
+        src: /usr/local/bin/instanceha-watchdog.py
+      register: watchdog_script_content
+
+    - name: Assert watchdog script has correct content
+      ansible.builtin.assert:
+        that:
+          - "'while running' in watchdog_script_content.content | b64decode"
+          - "'INTERVAL' in watchdog_script_content.content | b64decode"
+          - "'/dev/null' in watchdog_script_content.content | b64decode"
+        fail_msg: "Watchdog script content is incorrect"
+
+    - name: Check watchdog service unit exists
+      become: true
+      ansible.builtin.stat:
+        path: /etc/systemd/system/instanceha-watchdog.service
+      register: watchdog_service
+
+    - name: Assert watchdog service unit is deployed correctly
+      ansible.builtin.assert:
+        that:
+          - watchdog_service.stat.exists
+          - watchdog_service.stat.mode == '0644'
+        fail_msg: "Watchdog service unit not deployed or wrong permissions"
+
+    - name: Read watchdog service content
+      become: true
+      ansible.builtin.slurp:
+        src: /etc/systemd/system/instanceha-watchdog.service
+      register: watchdog_service_content
+
+    - name: Assert watchdog service has correct content
+      ansible.builtin.assert:
+        that:
+          - "'Type=simple' in watchdog_service_content.content | b64decode"
+          - "'Restart=on-failure' in watchdog_service_content.content | b64decode"
+          - "'instanceha-watchdog.py' in watchdog_service_content.content | b64decode"
+        fail_msg: "Watchdog service content is incorrect"
